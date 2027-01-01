@@ -110,7 +110,7 @@ def interp_gs_nearest(grd,sta,used_coords = "xy"):
 def interp_gs_linear(grd,sta,used_coords = "xy",reset_lon_range = True):
 
     if reset_lon_range:
-        grd = reset_lon_range(grd,sta)
+        grd = meteva.base.reset_lon_range(grd,sta)
         grd = reset_global_griddata(grd)
 
     #print("**0")
