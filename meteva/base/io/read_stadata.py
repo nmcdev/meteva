@@ -47,7 +47,7 @@ def read_station(filename,keep_alt = False,show = False):
                     sta = read_stadata_from_micaps3(filename)
             elif strs[1] == "16":
                 sta = read_stadata_from_micaps16(filename)
-            elif strs[1] == "1" or str[1] == "2" or str[1] == "8":
+            elif strs[1] in ("1", "2", "8"):
                 sta = read_stadata_from_micaps1_2_8(filename,column=3)
             else:
                 print(filename + "is not micaps第1、2、3、8类文件")
