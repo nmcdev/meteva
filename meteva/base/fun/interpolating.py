@@ -106,11 +106,63 @@ def interp_gs_nearest(grd,sta,used_coords = "xy"):
         return sta_all
 
 
+def _periodic_longitudes(lons):
+    # 完整半开全球轴由360/N和起点决定。先核对全轴格点归属，再核对生成精度。
+    lon = lons.astype(float, copy=False)
+    if lon.size < 2 or not np.all(np.diff(lon) > 0):
+        return None
+    step = 360 / lon.size
+    indexes = np.arange(lon.size)
+    expected = lon[0] + indexes * step
+    error = np.abs(lon - expected)
+    if not np.all(error < step / 2):
+        return None
+
+    dtype = lons.dtype if np.issubdtype(lons.dtype, np.floating) else float
+    eps64 = np.finfo(float).eps
+    eps32 = np.finfo(np.float32).eps
+    rounding_scale = abs(lon[0]) + 360 + np.abs(expected)
+    eps = max(np.finfo(dtype).eps, eps64)
+    matches = np.all(error <= eps * rounding_scale)
+
+    if not matches and eps < eps32:
+        # NetCDF坐标可先以float32存储、随后无损提升为float64。
+        if np.array_equal(lon, lon.astype(np.float32)):
+            matches = np.all(error <= eps32 * rounding_scale)
+        if not matches:
+            # grid_data中float32格距可经np.arange乘法提升为float64；
+            # 必须整轴符合此生成式，不能仅因为某个首差接近360/N就放宽容差。
+            promoted = lon[0] + indexes * float(np.float32(step))
+            matches = np.all(np.abs(lon - promoted) <= eps64 * (abs(lon[0]) + 360 + np.abs(promoted)))
+
+    return np.append(lon, lon[0] + 360) if matches else None
+
+
+def _linear_axis_weights(axis, stations):
+    # 使用文件实际格点而不是由第一格差重建；轴端点重复自身，避免越界。
+    x = np.asarray(stations, dtype=float)
+    i = np.searchsorted(axis, x, side="right") - 1
+    j = np.minimum(i + 1, axis.size - 1)
+    distance = axis[j] - axis[i]
+    fraction = np.divide(x - axis[i], distance, out=np.zeros_like(x), where=i != j)
+    return i, j, fraction
+
+
+def _periodic_lon_weights(lons, stations):
+    x = lons[0] + (np.asarray(stations, dtype=float) - lons[0]) % 360
+    return _linear_axis_weights(lons, x)
+
+
 #格点到站点的插值,线性
 def interp_gs_linear(grd,sta,used_coords = "xy",reset_lon_range = True):
 
-    if reset_lon_range:
-        grd = reset_lon_range(grd,sta)
+    lons = _periodic_longitudes(grd["lon"].values) if reset_lon_range else None
+    periodic = lons is not None
+    if periodic:
+        # 首列延拓到周期末端，保持原坐标及网格数据，不重建低精度经度轴。
+        grd = grd.isel(lon=np.arange(lons.size) % (lons.size - 1)).assign_coords(lon=lons)
+    elif reset_lon_range:
+        grd = meteva.base.reset_lon_range(grd,sta)
         grd = reset_global_griddata(grd)
 
     #print("**0")
@@ -123,18 +175,29 @@ def interp_gs_linear(grd,sta,used_coords = "xy",reset_lon_range = True):
     column_list2 = ['level','time','dtime','id', 'lon', 'lat']
     column_list2.extend(members)
     grid = meteva.base.get_grid_of_data(grd)
+    # 全球半开网格逐站换算周期经度，保留用于输出的原经度。
+    if periodic:
+        lats = grd["lat"].values.astype(float, copy=False)
+        lon = sta["lon"]
+        valid = (lon > -np.inf) & (lon < np.inf) & (lon != meteva.base.IV) & (sta["lat"] != meteva.base.IV)
+        sta = meteva.base.sele.between_lat_range(sta.loc[valid], lats[0], lats[-1])
     if used_coords == "xy":
-        sta1 = meteva.base.sele.in_grid_xy(sta, grid)
-        ig = ((sta1['lon'].values - grid.slon) // grid.dlon).astype(dtype = 'int16')
-        jg = ((sta1['lat'].values - grid.slat) // grid.dlat).astype(dtype = 'int16')
-        dx = (sta1['lon'].values - grid.slon) / grid.dlon - ig
-        dy = (sta1['lat'].values - grid.slat) / grid.dlat - jg
+        sta1 = sta if periodic else meteva.base.sele.in_grid_xy(sta, grid)
+        if periodic:
+            ig, ig1, dx = _periodic_lon_weights(lons, sta1["lon"])
+            jg, jg1, dy = _linear_axis_weights(lats, sta1["lat"])
+        else:
+            x = sta1["lon"].values - grid.slon
+            ig = (x // grid.dlon).astype(dtype='int16')
+            dx = x / grid.dlon - ig
+            ig1 = np.minimum(ig + 1, grid.nlon - 1)
+            jg = ((sta1['lat'].values - grid.slat) // grid.dlat).astype(dtype='int16')
+            dy = (sta1['lat'].values - grid.slat) / grid.dlat - jg
+            jg1 = np.minimum(jg + 1, grid.nlat - 1)
         c00 = (1 - dx) * (1 - dy)
         c01 = dx * (1 - dy)
         c10 = (1-dx) * dy
         c11 = dx * dy
-        ig1 = np.minimum(ig + 1, grid.nlon - 1)
-        jg1 = np.minimum(jg + 1, grid.nlat - 1)
         sta_list = []
         for i in range(len(levels)):
             for j in range(len(times)):
@@ -155,22 +218,30 @@ def interp_gs_linear(grd,sta,used_coords = "xy",reset_lon_range = True):
         return sta_all
 
     elif used_coords == "xyz":
-        sta1 = meteva.base.sele.in_grid_xyz(sta, grid)
+        if periodic:
+            sta1 = meteva.base.sele.between_level_range(sta, min(grid.levels), max(grid.levels))
+        else:
+            sta1 = meteva.base.sele.in_grid_xyz(sta, grid)
         lev_s = sta1["level"].values[:]
         lev_g = np.array(grid.levels)
         kg = meteva.base.tool.math_tools.get_index(lev_s,grid.levels)
         kg1 = np.minimum(kg + 1, len(grid.levels) - 1)
-        ig = ((sta1['lon'] - grid.slon) // grid.dlon).astype(dtype='int16')
-        jg = ((sta1['lat'] - grid.slat) // grid.dlat).astype(dtype='int16')
-        dx = (sta1['lon'] - grid.slon) / grid.dlon - ig
-        dy = (sta1['lat'] - grid.slat) / grid.dlat - jg
+        if periodic:
+            ig, ig1, dx = _periodic_lon_weights(lons, sta1["lon"])
+            jg, jg1, dy = _linear_axis_weights(lats, sta1["lat"])
+        else:
+            x = sta1["lon"] - grid.slon
+            ig = (x // grid.dlon).astype(dtype='int16')
+            dx = x / grid.dlon - ig
+            ig1 = np.minimum(ig + 1, grid.nlon - 1)
+            jg = ((sta1['lat'] - grid.slat) // grid.dlat).astype(dtype='int16')
+            dy = (sta1['lat'] - grid.slat) / grid.dlat - jg
+            jg1 = np.minimum(jg + 1, grid.nlat - 1)
         dz = (lev_s - lev_g[kg])/(lev_g[kg1] - lev_g[kg] + 1e-30)
         c00 = (1 - dx) * (1 - dy)
         c01 = dx * (1 - dy)
         c10 = (1 - dx) * dy
         c11 = dx * dy
-        ig1 = np.minimum(ig + 1, grid.nlon - 1)
-        jg1 = np.minimum(jg + 1, grid.nlat - 1)
         sta_all = None
         for j in range(len(times)):
             for k in range(len(dtimes)):
@@ -195,7 +266,7 @@ def interp_gs_linear(grd,sta,used_coords = "xy",reset_lon_range = True):
         '''
         还有问题
         '''
-        sta1 = meteva.base.sele.in_grid_xy(sta, grid)
+        sta1 = sta if periodic else meteva.base.sele.in_grid_xy(sta, grid)
         sta1 = meteva.base.sele.between_dtime_range(sta1,grid.dtimes[0],grid.dtimes[-1])
         dtime_g = np.array(grid.dtimes)
         lon_g = grd["lon"].values
@@ -211,6 +282,8 @@ def interp_gs_linear(grd,sta,used_coords = "xy",reset_lon_range = True):
         coords_s[:, 0] = sta1["dtime"].values
         coords_s[:, 1] = sta1["lat"].values
         coords_s[:, 2] = sta1["lon"].values
+        if periodic:
+            coords_s[:, 2] = lons[0] + (coords_s[:, 2] - lons[0]) % 360
         sta_all = None
         for j in range(len(times)):
             for k in range(len(levels)):
