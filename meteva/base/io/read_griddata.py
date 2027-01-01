@@ -1820,7 +1820,16 @@ def read_griddata_from_ctl(ctl_path,data_path = None,value_name = None,dtime_dim
         return None
 
 
-def decode_griddata_from_swan_d131_byteArray(byteArray,grid = None,level = None,time = None,dtime = 0,data_name = "data0",scale_type=0,outer_value = None):
+# D131 DataName may be a product code or a free-form description, not a unit.
+_SWAN_D131_UNITS = {
+    b'QPE': 'mm', b'CR': 'dBZ', b'MCR': 'dBZ', b'REF': 'dBZ',
+    b'ET': 'km', b'TOP': 'km', b'VIL': 'kg m-2', b'ZDR': 'dB', b'MZDR': 'dB',
+    b'TDMOSAIC': 'dBZ', b'KDP': 'degree km-1', b'CC': '1',
+}
+
+
+def decode_griddata_from_swan_d131_byteArray(byteArray,grid = None,level = None,time = None,dtime = 0,data_name = "data0",scale_type=0,outer_value = None, units=None):
+    """解码 D131。units 可指定产品物理单位；未知产品未指定时不标注，单位不改变数值缩放。"""
     head_dtype_raw = [
         ('ZonName', 'S12'),
         ('DataName', 'S38'),
@@ -1915,13 +1924,22 @@ def decode_griddata_from_swan_d131_byteArray(byteArray,grid = None,level = None,
         grd  = meteva.base.interp_gg_linear(grd,grid,outer_value=outer_value)
     if data_name is not None:
         grd.attrs['short_name'] = data_name
-        grd.attrs['units'] = 'mm'
+    if units is None:
+        product = head_info['DataName'][0].partition(b'\x00')[0].strip().upper()
+        # SWAN also uses product code + _YYYYMMDDHHMMSS in DataName.
+        code, _, stamp = product.partition(b'_')
+        if len(stamp) == 14 and stamp.isdigit():
+            product = code
+        units = _SWAN_D131_UNITS.get(product)
+    if units is not None:
+        grd.attrs['units'] = units
     grd.attrs['Conventions'] = "CF-1.6"
     grd.attrs['Origin'] = 'MICAPS Cassandra Server'
     return grd
 
 
-def read_griddata_from_swan_d131(filename,grid = None,level = None,time = None,dtime = None,data_name = "data0",dtime_units = "hour",show = False,scale_type = 0,outer_value = None):
+def read_griddata_from_swan_d131(filename,grid = None,level = None,time = None,dtime = None,data_name = "data0",dtime_units = "hour",show = False,scale_type = 0,outer_value = None, units=None):
+    """读取 SWAN D131 网格；可用 units 显式指定产品单位（如 mm、dBZ 或 km）。"""
     try:
         if not os.path.exists(filename):
             print(filename + " does not exist")
@@ -1938,7 +1956,7 @@ def read_griddata_from_swan_d131(filename,grid = None,level = None,time = None,d
             byteArray = bz2.decompress(byteArray)
 
         grd = decode_griddata_from_swan_d131_byteArray(byteArray, grid, level=level, time=time, dtime=dtime,
-                                                   data_name=data_name,scale_type=scale_type)
+                                                   data_name=data_name, scale_type=scale_type, units=units)
         if show:
             print("success read from " + filename)
         grd.attrs["dtime_units"] = dtime_units
@@ -2039,7 +2057,8 @@ def read_griddata_from_ensemble_sav(filename, dt=None, unit='mm', var=None,dtime
 
 
 def read_griddata_from_swan_d131_gds(filename, grid=None, level=None, time=None, dtime=None, data_name="data0",dtime_units = "hour",
-                                     show=False, scale_type=0,outer_value = None):
+                                     show=False, scale_type=0,outer_value = None, units=None):
+    """读取 SWAN D131 网格；可用 units 显式指定产品单位（如 mm、dBZ 或 km）。"""
     # ip 为字符串形式，示例 “10.20.30.40”
     # port 为整数形式
     # filename 为字符串形式 示例 "ECMWF_HR/TCDC/19083108.000"
@@ -2068,7 +2087,7 @@ def read_griddata_from_swan_d131_gds(filename, grid=None, level=None, time=None,
                     byteArray = bz2.decompress(byteArray)
 
                 grd = decode_griddata_from_swan_d131_byteArray(byteArray, grid, level=level, time=time, dtime=dtime,
-                                                               data_name=data_name, scale_type=scale_type)
+                                                               data_name=data_name, scale_type=scale_type, units=units)
                 grd.attrs["dtime_units"] = dtime_units
                 return grd
             else:
